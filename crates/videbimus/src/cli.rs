@@ -16,6 +16,10 @@
 //!                                   with placeholders for the rest, into a
 //!                                   review file; builds nothing
 //!   stop                            stop the build running on the store
+//!   gc [CONFIG…] [--keep N] [--dry-run]
+//!                                   delete builds the config (and any other
+//!                                   CONFIG sharing the store) no longer
+//!                                   reaches, but each name's N newest (1)
 //! ```
 //!
 //! `--config` defaults to `video.kdl`. The profile is `background` for
@@ -162,6 +166,8 @@ struct Args {
     out: Option<PathBuf>,
     open: bool,
     help: bool,
+    keep: Option<String>,
+    dry_run: bool,
     positional: Vec<String>,
 }
 
@@ -185,6 +191,8 @@ fn parse(args: impl Iterator<Item = String>) -> Result<Args, String> {
             "--profile" => a.profile = Some(value("--profile")?),
             "--out" => a.out = Some(value("--out")?.into()),
             "--open" => a.open = true,
+            "--keep" => a.keep = Some(value("--keep")?),
+            "--dry-run" => a.dry_run = true,
             "-h" | "--help" => a.help = true,
             "--" => a.positional.extend(it.by_ref()),
             f if f.starts_with('-')
@@ -214,6 +222,10 @@ commands:
   review [--out FILE] [--open]    assemble the built segments, with placeholders for the
                                   rest, into a review file (and open it); builds nothing
   stop                            stop the build running on the store
+  gc [CONFIG…] [--keep N] [--dry-run]
+                                  delete the builds this config, and each other CONFIG
+                                  sharing the store, no longer reaches, keeping each
+                                  name's N newest of those (default 1)
 
 options:
   --config FILE   the config (default {DEFAULT_CONFIG})
@@ -221,7 +233,9 @@ options:
   --profile P     interactive, background or overnight
   --out PATH      where preview writes frames (default {DEFAULT_PREVIEW} beside the config),
                   or review its file (default <output>.review.<ext> beside the output)
-  --open          open the review file with the system's player",
+  --open          open the review file with the system's player
+  --keep N        how many unreached builds gc keeps per name
+  --dry-run       gc lists what it would delete, and deletes nothing",
         store = crate::project::DEFAULT_STORE
     )
 }
@@ -265,6 +279,7 @@ pub(crate) fn run(
         "status" => cx.status(),
         "review" => cx.review(&a.positional[1..]),
         "stop" => cx.stop(),
+        "gc" => cx.gc(&a.positional[1..]),
         other => {
             console.warn(&format!(
                 "error: there is no command `{other}`\n\n{}",
@@ -684,6 +699,179 @@ impl Cx<'_> {
                 ExitCode::FAILURE
             }
         }
+    }
+    /// For gc: the store's root, opened read-only, the keys this config
+    /// and each config in `rest` reach, and the assets whose keys aren't
+    /// known yet. `None` if there is no store.
+    #[allow(clippy::type_complexity)]
+    fn reached(
+        &self,
+        rest: &[String],
+    ) -> Result<
+        Option<(
+            PathBuf,
+            Store,
+            std::collections::HashSet<videbimus_core::AssetKey>,
+            Vec<String>,
+        )>,
+        ExitCode,
+    > {
+        let Some(project) = self.load() else {
+            return Err(ExitCode::FAILURE);
+        };
+        let root = project.store().to_owned();
+        if !root.is_dir() {
+            self.console.say(&format!(
+                "there is no store at {}: nothing to collect",
+                root.display()
+            ));
+            return Ok(None);
+        }
+        let mut projects = vec![project];
+        for config in rest {
+            match self.app.load(Path::new(config), self.args.store.as_deref()) {
+                Ok(p) => {
+                    if !same_dir(p.store(), &root) {
+                        self.console.warn(&format!(
+                            "error: {config} uses the store {}, not {}; collect each store with its own configs",
+                            p.store().display(),
+                            root.display()
+                        ));
+                        return Err(ExitCode::from(2));
+                    }
+                    projects.push(p);
+                }
+                Err(e) => {
+                    self.console.warn(e.to_string().trim_end());
+                    return Err(ExitCode::FAILURE);
+                }
+            }
+        }
+        let reader = match Store::open_read_only(&root) {
+            Ok(s) => s,
+            Err(e) => {
+                self.console.warn(&format!("error: the store: {e}"));
+                return Err(ExitCode::FAILURE);
+            }
+        };
+        let mut reachable = std::collections::HashSet::new();
+        let mut pending = Vec::new();
+        for p in &projects {
+            for a in videbimus_progress::asset_statuses(p.graph(), Some(&reader)) {
+                match a.key {
+                    Some(k) => {
+                        reachable.insert(k);
+                    }
+                    None => pending.push(a.name),
+                }
+            }
+        }
+        Ok(Some((root, reader, reachable, pending)))
+    }
+
+    /// Deletes the builds no config sharing the store reaches (ADR 0003
+    /// §6): the keys `status` computes for each asset, of this config and
+    /// of each named in `rest`, are kept, and so are each name's newest
+    /// `--keep` (1) others, so a reverted edit is still a cache hit.
+    fn gc(&self, rest: &[String]) -> ExitCode {
+        let keep = match self.args.keep.as_deref().map(str::parse::<usize>) {
+            None => 1,
+            Some(Ok(n)) => n,
+            Some(Err(_)) => {
+                self.console.warn(&format!(
+                    "error: --keep takes a number of builds, such as --keep 1, not `{}`",
+                    self.args.keep.as_deref().unwrap_or_default()
+                ));
+                return ExitCode::from(2);
+            }
+        };
+        let (root, reader, reachable, pending) = match self.reached(rest) {
+            Ok(Some(r)) => r,
+            Ok(None) => return ExitCode::SUCCESS,
+            Err(code) => return code,
+        };
+        let names = |report: &videbimus_store::GcReport| -> Vec<String> {
+            report
+                .removed
+                .iter()
+                .map(|(k, size)| {
+                    let name = reader
+                        .manifest(*k)
+                        .ok()
+                        .flatten()
+                        .map_or_else(|| "(no manifest)".to_owned(), |m| m.name);
+                    format!("  {k}  {:>7}  {name}", videbimus_progress::bytes(*size))
+                })
+                .collect()
+        };
+        if !pending.is_empty() && keep == 0 {
+            self.console.warn(&format!(
+                "error: the current keys of {} aren't known until their inputs are built, so --keep 0 would delete their last builds; build first, or keep 1",
+                pending.join(", ")
+            ));
+            return ExitCode::from(2);
+        }
+        if self.args.dry_run {
+            let report = match reader.gc_plan(&reachable, keep) {
+                Ok(r) => r,
+                Err(e) => {
+                    self.console.warn(&format!("error: the store: {e}"));
+                    return ExitCode::FAILURE;
+                }
+            };
+            for line in names(&report) {
+                self.console.say(&line);
+            }
+            self.console.say(&format!(
+                "would delete {} builds ({}), keeping {}",
+                report.removed.len(),
+                videbimus_progress::bytes(report.freed_bytes),
+                report.kept
+            ));
+            return ExitCode::SUCCESS;
+        }
+        // Taking the store for writing takes its lock: a running build
+        // refuses it.
+        let store = match Store::open(&root) {
+            Ok((s, _)) => s,
+            Err(e) => {
+                self.console.warn(&format!("error: {e}"));
+                return ExitCode::FAILURE;
+            }
+        };
+        let plan = match store.gc_plan(&reachable, keep) {
+            Ok(r) => names(&r),
+            Err(e) => {
+                self.console.warn(&format!("error: the store: {e}"));
+                return ExitCode::FAILURE;
+            }
+        };
+        match store.gc(&reachable, keep) {
+            Ok(report) => {
+                for line in plan {
+                    self.console.say(&line);
+                }
+                self.console.say(&format!(
+                    "deleted {} builds ({}), kept {}",
+                    report.removed.len(),
+                    videbimus_progress::bytes(report.freed_bytes),
+                    report.kept
+                ));
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                self.console.warn(&format!("error: the store: {e}"));
+                ExitCode::FAILURE
+            }
+        }
+    }
+}
+
+/// Whether `a` and `b` are the same directory.
+fn same_dir(a: &Path, b: &Path) -> bool {
+    match (a.canonicalize(), b.canonicalize()) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => a == b,
     }
 }
 

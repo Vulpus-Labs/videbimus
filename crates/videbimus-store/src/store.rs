@@ -511,6 +511,68 @@ impl Store {
             .map(|m| m.output_hash.map_or(key, AssetKey)))
     }
 
+    /// What [`gc`](Self::gc) would delete, deleting nothing: the report it
+    /// would give. Works on a read-only store, so it can be shown while a
+    /// build runs (that build's own keys are then not known to be active,
+    /// so a plan made then may list them).
+    ///
+    /// # Errors
+    ///
+    /// I/O.
+    pub fn gc_plan(
+        &self,
+        reachable: &HashSet<AssetKey>,
+        keep_generations: usize,
+    ) -> Result<GcReport> {
+        Ok(self.gc_plan_records(reachable, keep_generations)?.0)
+    }
+
+    fn gc_plan_records(
+        &self,
+        reachable: &HashSet<AssetKey>,
+        keep_generations: usize,
+    ) -> Result<(GcReport, Vec<NameRecord>)> {
+        let mut keep: HashSet<AssetKey> = reachable.union(&self.active()).copied().collect();
+        let names_dir = self.inner.root.join(NAMES);
+        let mut records = Vec::new();
+        if names_dir.is_dir() {
+            for entry in fs::read_dir(&names_dir).map_err(io_err(&names_dir))? {
+                let path = entry.map_err(io_err(&names_dir))?.path();
+                if path.extension().is_some_and(|e| e == "json")
+                    && let Some(rec) = read_json::<NameRecord>(&path)?
+                {
+                    records.push(rec);
+                }
+            }
+        }
+        for rec in &records {
+            keep.extend(
+                rec.generations
+                    .iter()
+                    .map(|g| g.key)
+                    .filter(|k| !reachable.contains(k) && self.key_dir(*k).is_dir())
+                    .take(keep_generations),
+            );
+        }
+        let mut report = GcReport::default();
+        let root = &self.inner.root;
+        for entry in fs::read_dir(root).map_err(io_err(root))? {
+            let entry = entry.map_err(io_err(root))?;
+            let Some(key) = entry.file_name().to_str().and_then(parse_key) else {
+                continue;
+            };
+            if keep.contains(&key) {
+                report.kept += 1;
+                continue;
+            }
+            let size = tree_size(&entry.path());
+            report.removed.push((key, size));
+            report.freed_bytes += size;
+        }
+        report.removed.sort();
+        Ok((report, records))
+    }
+
     /// Deletes every key that is neither in `reachable` (what the current
     /// config reaches, inputs included), nor among the `keep_generations`
     /// newest unreachable keys of some name, nor being written. Name
@@ -529,44 +591,17 @@ impl Store {
     /// [`Error::ReadOnly`], or I/O.
     pub fn gc(&self, reachable: &HashSet<AssetKey>, keep_generations: usize) -> Result<GcReport> {
         self.writable()?;
-        let active = self.active();
-        let mut keep: HashSet<AssetKey> = reachable.union(&active).copied().collect();
-        let names_dir = self.inner.root.join(NAMES);
-        let mut records = Vec::new();
-        for entry in fs::read_dir(&names_dir).map_err(io_err(&names_dir))? {
-            let path = entry.map_err(io_err(&names_dir))?.path();
-            if path.extension().is_some_and(|e| e == "json")
-                && let Some(rec) = read_json::<NameRecord>(&path)?
-            {
-                records.push(rec);
-            }
-        }
-        for rec in &records {
-            keep.extend(
-                rec.generations
-                    .iter()
-                    .map(|g| g.key)
-                    .filter(|k| !reachable.contains(k) && self.key_dir(*k).is_dir())
-                    .take(keep_generations),
-            );
-        }
-
-        let mut report = GcReport::default();
+        let (doomed, records) = self.gc_plan_records(reachable, keep_generations)?;
+        let mut report = GcReport {
+            kept: doomed.kept,
+            ..GcReport::default()
+        };
         let root = &self.inner.root;
-        for entry in fs::read_dir(root).map_err(io_err(root))? {
-            let entry = entry.map_err(io_err(root))?;
-            let Some(key) = entry.file_name().to_str().and_then(parse_key) else {
-                continue;
-            };
-            if keep.contains(&key) {
-                report.kept += 1;
-                continue;
-            }
-            let dir = entry.path();
-            let size = tree_size(&dir);
-            let doomed = self.staged(&format!("gc.{}", key_hex(&key)));
-            fs::rename(&dir, &doomed).map_err(io_err(&dir))?;
-            remove_any(&doomed)?;
+        for (key, size) in doomed.removed {
+            let dir = self.key_dir(key);
+            let staged = self.staged(&format!("gc.{}", key_hex(&key)));
+            fs::rename(&dir, &staged).map_err(io_err(&dir))?;
+            remove_any(&staged)?;
             report.removed.push((key, size));
             report.freed_bytes += size;
         }

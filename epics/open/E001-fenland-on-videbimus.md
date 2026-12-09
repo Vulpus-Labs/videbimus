@@ -37,6 +37,7 @@ after this epic.
 | 0015 | Keys for files read outside the asset system (images, fonts, `dir`) |
 | 0016 | Command recipe: probe timeouts, probing only when needed, undeclared programs |
 | 0017 | Replace `Component::needs` with name-based asset reads |
+| 0019 | `gc` on the command line: delete the builds no config reaches (closed) |
 
 ## Dependency order
 

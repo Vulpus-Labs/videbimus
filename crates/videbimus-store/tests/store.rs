@@ -735,7 +735,11 @@ fn gc_keeps_what_is_reachable_plus_n_generations() {
 
     let current = shots[4].key();
     let reachable = HashSet::from([current, other.key()]);
+    // The plan deletes nothing, and is what gc then does.
+    let plan = store.gc_plan(&reachable, 2).unwrap();
+    assert!(store.key_dir(shots[0].key()).is_dir());
     let report = store.gc(&reachable, 2).unwrap();
+    assert_eq!(plan, report);
 
     let removed: HashSet<AssetKey> = report.removed.iter().map(|(k, _)| *k).collect();
     assert_eq!(

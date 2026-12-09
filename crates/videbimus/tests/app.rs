@@ -685,3 +685,59 @@ sequence "main" to=(f)10 {
     assert!(c.out().contains("3 of 3 segments built"), "{}", c.out());
     assert!(out.is_file());
 }
+
+#[test]
+fn gc_deletes_what_no_config_reaches() {
+    let d = Dir::new(SCENE);
+    let (code, c) = d.run(&app(), &["build", "s01/frames", "unused"]);
+    assert_eq!(code, ExitCode::SUCCESS, "{}{}", c.out(), c.err());
+    // Two edits: s01/frames has three builds, the newest current.
+    for grey in ["0.6", "0.7"] {
+        std::fs::write(
+            d.config(),
+            SCENE.replace("grey=0.5", &format!("grey={grey}")),
+        )
+        .unwrap();
+        let (code, c) = d.run(&app(), &["build", "s01/frames"]);
+        assert_eq!(code, ExitCode::SUCCESS, "{}{}", c.out(), c.err());
+    }
+    // Another config sharing the store reaches `unused`; this one, edited,
+    // doesn't.
+    std::fs::write(
+        d.config(),
+        SCENE
+            .replace("grey=0.5", "grey=0.7")
+            .replace("grey=0.1", "grey=0.2"),
+    )
+    .unwrap();
+    let other = d.path().join("other.kdl");
+    std::fs::write(&other, SCENE.replace("grey=0.5", "grey=0.7")).unwrap();
+    let other = other.display().to_string();
+
+    let (code, c) = d.run(&app(), &["gc", &other, "--dry-run"]);
+    assert_eq!(code, ExitCode::SUCCESS, "{}", c.err());
+    let out = c.out();
+    assert!(out.contains("would delete 1 builds"), "{out}");
+    assert_eq!(
+        out.matches("s01/frames").count(),
+        1,
+        "the oldest, not the one kept: {out}"
+    );
+
+    let (code, c) = d.run(&app(), &["gc", &other, "--keep", "0"]);
+    assert_eq!(code, ExitCode::SUCCESS, "{}", c.err());
+    assert!(c.out().contains("deleted 2 builds"), "{}", c.out());
+    let (code, c) = d.run(&app(), &["build", "s01/frames"]);
+    assert_eq!(code, ExitCode::SUCCESS);
+    assert!(c.out().contains("s01/frames: cached"), "{}", c.out());
+
+    // Alone, this config no longer reaches `unused` at grey 0.1.
+    let (code, c) = d.run(&app(), &["gc", "--keep", "0"]);
+    assert_eq!(code, ExitCode::SUCCESS, "{}", c.err());
+    assert!(c.out().contains("unused"), "{}", c.out());
+    assert!(c.out().contains("deleted 1 builds"), "{}", c.out());
+
+    let (code, c) = d.run(&app(), &["gc", "--keep", "many"]);
+    assert_eq!(code, ExitCode::from(2));
+    assert!(c.err().contains("--keep takes a number"), "{}", c.err());
+}
